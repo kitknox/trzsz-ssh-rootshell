@@ -124,8 +124,9 @@ tssh_tailscale_build_tags() {
 
 # The app's framework builds against a copy of tailscale.com with the app's
 # WireGuard memory options (scripts/_app-tailscale/mem_ios.go): the network
-# extension's buffer ceiling deadlocks the in-app engine after a suspend. The
-# copy lives in the disposable build module; call after tssh_prepare_build_module.
+# extension's staged-packet limit drops the in-app engine's reconnects after a
+# suspend. The copy lives in the disposable build module; call after
+# tssh_prepare_build_module.
 tssh_use_app_tailscale() {
     local replacement="$1"
     local ts_dir

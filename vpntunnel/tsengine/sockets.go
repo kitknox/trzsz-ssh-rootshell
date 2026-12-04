@@ -99,8 +99,8 @@ func (e *Engine) ResetSockets() error {
 // await runs fn and reports whether it returned in time. With unstick it
 // keeps freeing WireGuard's receive loops meanwhile, since its bind close
 // waits for them. A magicsock rebind racing it (link change, send error)
-// hands them a live socket; packets staged for peers without a session can
-// hold the whole buffer pool (64 on iOS) they need to see the close.
+// hands them a live socket. Older wireguard-go let packets staged for peers
+// without a session hold the whole buffer pool they needed to see the close.
 func (e *Engine) await(what string, unstick bool, fn func()) bool {
 	var peers []device.NoisePublicKey
 	if unstick {
@@ -179,7 +179,7 @@ func (e *Engine) flushStaged(peers []device.NoisePublicKey) {
 	}
 	for _, k := range peers {
 		if p, ok := dev.LookupActivePeer(k); ok {
-			p.FlushStagedPackets()
+			p.FlushStagedPackets(0) // 0: no limit
 		}
 	}
 }

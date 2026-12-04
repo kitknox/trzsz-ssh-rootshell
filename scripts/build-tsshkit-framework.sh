@@ -325,7 +325,7 @@ verify_slice() {
     for marker in tailscale.com/wgengine.NewUserspaceEngine github.com/trzsz/trzsz-ssh/vpntunnel. github.com/trzsz/trzsz-ssh/iosbridge. ; do
         LC_ALL=C grep -a -q "$marker" "$binary" || error "$identifier is missing $marker"
     done
-    # The runtime pool-ceiling switch only exists in the replacement mem_ios.go.
+    # The runtime staged-limit switch only exists in the replacement mem_ios.go.
     LC_ALL=C grep -a -q '\.appex/' "$binary" || error "$identifier was not built with scripts/_app-tailscale/mem_ios.go"
 
     if [[ "$DEPENDENCY_MODE" == "remote" ]] && strings "$binary" | grep -Eq '/Users/|/home/[^/]+/'; then
