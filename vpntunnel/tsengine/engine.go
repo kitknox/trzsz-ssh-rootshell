@@ -55,6 +55,7 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsconst"
 	"tailscale.com/tsd"
+	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/logid"
 	"tailscale.com/wgengine"
@@ -449,6 +450,18 @@ type Peer struct {
 	IPs            []string `json:"ips,omitempty"`
 	Online         bool     `json:"online"`
 	ExitNodeOption bool     `json:"exitNodeOption,omitempty"`
+	// Version is the peer's Tailscale release, like "1.106.3".
+	// Tailscale's control server leaves it out for peers; CapVersion always comes.
+	Version string `json:"version,omitempty"`
+	// Hybrid means handshakes with this peer are hybrid post-quantum.
+	Hybrid bool `json:"hybrid,omitempty"`
+	// CapVersion is the peer's Tailscale capability version.
+	CapVersion int `json:"capVersion,omitempty"`
+	// LastHandshake is the last completed WireGuard handshake, in Unix seconds.
+	LastHandshake int64 `json:"lastHandshake,omitempty"`
+	// Path is "direct", "peerRelay" or "derp" (in Relay's region).
+	Path  string `json:"path,omitempty"`
+	Relay string `json:"relay,omitempty"`
 }
 
 // Status is the JSON both Swift sides decode as TailnetStatus.
@@ -467,6 +480,8 @@ type Status struct {
 	ExitNodeID     string `json:"exitNodeID,omitempty"`
 	ExitNodeOnline bool   `json:"exitNodeOnline,omitempty"`
 	StateVersion   int64  `json:"stateVersion"`
+	// Version is this engine's Tailscale release.
+	Version string `json:"version,omitempty"`
 }
 
 func toPeer(ps *ipnstate.PeerStatus, online bool) Peer {
@@ -494,6 +509,7 @@ func (e *Engine) Status() Status {
 		out.Error = e.loginError()
 	}
 	out.StateVersion = e.stateVersion.Load()
+	out.Version = TailscaleVersion()
 	if t := st.CurrentTailnet; t != nil {
 		out.Tailnet = t.Name
 		out.MagicDNSSuffix = t.MagicDNSSuffix
@@ -506,9 +522,19 @@ func (e *Engine) Status() Status {
 		out.ExitNodeID = string(x.ID)
 		out.ExitNodeOnline = x.Online
 	}
+	var nodes map[key.NodePublic]tailcfg.NodeView
+	if nm := e.LB.NetMap(); nm != nil {
+		nodes = make(map[key.NodePublic]tailcfg.NodeView, len(nm.Peers))
+		for _, n := range nm.Peers {
+			nodes[n.Key()] = n
+		}
+	}
 	out.PeersTotal = len(st.Peer)
-	for _, ps := range st.Peer {
-		out.Peers = append(out.Peers, toPeer(ps, ps.Online))
+	for k, ps := range st.Peer {
+		p := toPeer(ps, ps.Online)
+		node, ok := nodes[k]
+		addSessionInfo(&p, ps, node, ok)
+		out.Peers = append(out.Peers, p)
 	}
 	slices.SortFunc(out.Peers, func(a, b Peer) int {
 		if a.Online != b.Online {
