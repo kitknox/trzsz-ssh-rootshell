@@ -82,12 +82,12 @@ func (a *swiftBackedAgent) List() ([]*agent.Key, error) {
 		if err != nil {
 			continue
 		}
-		pubKey, err := ssh.ParsePublicKey(blob)
-		if err != nil {
+		format := identityFormat(blob)
+		if format == "" {
 			continue
 		}
 		keys = append(keys, &agent.Key{
-			Format:  pubKey.Type(),
+			Format:  format,
 			Blob:    blob,
 			Comment: id.Comment,
 		})
