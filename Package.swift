@@ -17,18 +17,18 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "TrzszSSH",
-            url: "https://github.com/kitknox/trzsz-ssh-rootshell/releases/download/v0.2.34/TrzszSSH.xcframework.zip",
-            checksum: "6723f6179b7ea908ac836360986c056e5961dff3c8027f9715ee0c257645d77a"
+            url: "https://github.com/kitknox/trzsz-ssh-rootshell/releases/download/v0.2.35/TrzszSSH.xcframework.zip",
+            checksum: "b563d4a93669dcc043d1c223318860d337a847729fc2f36f59e6e903e14284af"
         ),
         .binaryTarget(
             name: "VPNTunnel",
-            url: "https://github.com/kitknox/trzsz-ssh-rootshell/releases/download/v0.2.34/VPNTunnel.xcframework.zip",
-            checksum: "14baba113a33eb7d536464d8e6625f2efbe1be4d4e0cc2cab181cd7cdb6a5fcb"
+            url: "https://github.com/kitknox/trzsz-ssh-rootshell/releases/download/v0.2.35/VPNTunnel.xcframework.zip",
+            checksum: "b7ab27c1acfed7b339eea3fffc5b2fbb9acbf99de60be7f624695b5674e40551"
         ),
         .binaryTarget(
             name: "TsshKit",
-            url: "https://github.com/kitknox/trzsz-ssh-rootshell/releases/download/v0.2.34/TsshKit.xcframework.zip",
-            checksum: "d5ed37bd07b33b63b6b02d052b6aa65ce37ab09f1183733545906118513918ef"
+            url: "https://github.com/kitknox/trzsz-ssh-rootshell/releases/download/v0.2.35/TsshKit.xcframework.zip",
+            checksum: "366d20f4a2a09f54347d401f3890454c1acfe7582151cfbbfb3d5034e260eff8"
         ),
     ]
 )
