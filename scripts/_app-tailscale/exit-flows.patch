@@ -1,0 +1,106 @@
+--- device/device.go
++++ device/device.go
+@@ -19,7 +19,22 @@
+ 	"github.com/tailscale/wireguard-go/tun"
+ )
+
++// A handled packet uses only the returned key. A zero key drops it.
++func (d *Device) SetExitFlowLookup(f func(packet []byte, inbound bool) (NoisePublicKey, bool)) {
++	if f == nil {
++		d.exitFlow.Store(nil)
++		return
++	}
++	// Exit routing also works if no ordinary lookup has been installed.
++	d.allowedips.mu.Lock()
++	d.allowedips.device = d
++	d.exitFlow.Store(&f)
++	d.allowedips.mu.Unlock()
++}
++
+ type Device struct {
++	exitFlow atomic.Pointer[func([]byte, bool) (NoisePublicKey, bool)]
++
+ 	config config
+
+ 	state struct {
+--- device/allowedips.go
++++ device/allowedips.go
+@@ -259,7 +259,7 @@
+ 	ipv6 *trieEntry
+
+ 	peerByIPPacketFunc PeerByIPPacketFunc // if non-nil, called to look up peers by IP
+-	device             *Device            // back-reference to parent device; non-nil only if peerByIPPacketFunc is set
++	device             *Device            // back-reference to parent device; set by either packet lookup hook
+ }
+
+ func (table *AllowedIPs) EntriesForPeer(peer *Peer, cb func(prefix netip.Prefix) bool) {
+@@ -362,15 +362,27 @@
+ // parameters are forwarded to it; see [PeerByIPPacketFunc] for details.
+ func (table *AllowedIPs) LookupFromPacket(src, dst netip.Addr, ipPkt []byte) *Peer {
+ 	table.mu.RLock()
+-	if f := table.peerByIPPacketFunc; f != nil {
+-		device := table.device
+-		table.mu.RUnlock()
+-
++	device, f := table.device, table.peerByIPPacketFunc
++	table.mu.RUnlock()
++
++	// Consult the exit pin before both the normal callback and trie.
++	if device != nil {
++		if lookup := device.exitFlow.Load(); lookup != nil {
++			if pk, handled := (*lookup)(ipPkt, false); handled {
++				if pk == (NoisePublicKey{}) {
++					return nil
++				}
++				return device.LookupPeer(pk)
++			}
++		}
++	}
++	if f != nil {
+ 		if pubk, ok := f(src, dst, ipPkt); ok {
+ 			return device.LookupPeer(pubk)
+ 		}
+ 		return nil
+ 	}
++	table.mu.RLock()
+ 	defer table.mu.RUnlock()
+
+ 	switch {
+--- device/receive.go
++++ device/receive.go
+@@ -446,6 +446,17 @@
+ 	}
+ }
+
++// A pinned flow accepts replies only from its selected peer, even if a
++// different peer owns the default route.
++func (peer *Peer) allowedPacketSource(src netip.Addr, packet []byte) bool {
++	if lookup := peer.device.exitFlow.Load(); lookup != nil {
++		if pk, handled := (*lookup)(packet, true); handled {
++			return pk != (NoisePublicKey{}) && pk == peer.handshake.remoteStatic
++		}
++	}
++	return peer.AllowedPeerSourceIP(src)
++}
++
+ // processInboundContainer waits for the decryption routine to finish
+ // filling elemsContainer, then writes the valid packets to the TUN
+ // device and returns the container to the pool.
+@@ -521,7 +532,7 @@
+ 			elem.packet = elem.packet[:length]
+ 			src := elem.packet[IPv4offsetSrc : IPv4offsetSrc+net.IPv4len]
+ 			srcAddr, _ := netip.AddrFromSlice(src)
+-			if !peer.AllowedPeerSourceIP(srcAddr) {
++			if !peer.allowedPacketSource(srcAddr, elem.packet) {
+ 				device.log.Verbosef("IPv4 packet with disallowed source address from %v", peer)
+ 				continue
+ 			}
+@@ -539,7 +550,7 @@
+ 			elem.packet = elem.packet[:length]
+ 			src := elem.packet[IPv6offsetSrc : IPv6offsetSrc+net.IPv6len]
+ 			srcAddr, _ := netip.AddrFromSlice(src)
+-			if !peer.AllowedPeerSourceIP(srcAddr) {
++			if !peer.allowedPacketSource(srcAddr, elem.packet) {
+ 				device.log.Verbosef("IPv6 packet with disallowed source address from %v", peer)
+ 				continue
+ 			}

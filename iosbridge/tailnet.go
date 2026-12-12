@@ -42,6 +42,7 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsaddr"
+	"tailscale.com/util/lru"
 )
 
 const tailnetBuilt = true
@@ -83,6 +84,7 @@ type inAppTailnet struct {
 
 	mu       sync.Mutex
 	lastEmit string
+	exitDNS  lru.Cache[exitDNSKey, *exitDNSClient]
 
 	traffic tailnetTraffic
 	udp     udpBindings
@@ -147,11 +149,15 @@ func (t *inAppTailnet) emitLoop() {
 
 func (t *inAppTailnet) close() {
 	t.stop()
+	t.clearExitDNS()
 	t.core.Close()
 }
 
-func (t *inAppTailnet) login() error  { return t.core.Login() }
-func (t *inAppTailnet) logout() error { return t.core.Logout() }
+func (t *inAppTailnet) login() error { return t.core.Login() }
+func (t *inAppTailnet) logout() error {
+	defer t.clearExitDNS()
+	return t.core.Logout()
+}
 
 func (t *inAppTailnet) statusJSON() string {
 	b, _ := json.Marshal(t.core.Status())

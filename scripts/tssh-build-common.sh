@@ -139,8 +139,19 @@ tssh_use_app_tailscale() {
     # Module cache files are read-only; the next build's cleanup must delete them.
     chmod -R u+w "$copy"
     cp "$replacement" "$copy/$target"
+    cp "$(dirname "$replacement")/exit_node.go" "$copy/ipn/ipnlocal/"
+
+    # Only the in-app engine installs the bidirectional TCP flow lookup.
+    # Patch a disposable copy, never the shared Go module cache.
+    local wg_dir wg_copy="$TSSH_BUILD_MODULE_DIR/.app-wireguard"
+    wg_dir="$(cd "$TSSH_BUILD_MODULE_DIR" && GOWORK=off GOTOOLCHAIN="$TSSH_GO_TOOLCHAIN_VERSION" \
+        go mod download -json github.com/tailscale/wireguard-go | sed -n 's/^[[:space:]]*"Dir": "\(.*\)",$/\1/p')"
+    [[ -f "$wg_dir/device/allowedips.go" ]] || tssh_error "missing wireguard-go sources"
+    cp -R "$wg_dir" "$wg_copy"
+    chmod -R u+w "$wg_copy"
+    patch -s -F0 -d "$wg_copy" -p0 < "$(dirname "$replacement")/exit-flows.patch" || tssh_error "wireguard-go flow lookup patch failed"
     (cd "$TSSH_BUILD_MODULE_DIR" && GOWORK=off GOTOOLCHAIN="$TSSH_GO_TOOLCHAIN_VERSION" \
-        go mod edit -replace="tailscale.com=$copy")
+        go mod edit -replace="tailscale.com=$copy" -replace="github.com/tailscale/wireguard-go=$wg_copy")
 }
 
 tssh_write_generated_module() {
@@ -167,6 +178,7 @@ EOF
         printf "replace github.com/trzsz/trzsz-ssh/vpntunnel => %s/vpntunnel\n" "$module_source" >> "$generated_dir/go.mod"
         if [[ -d "$module_source/.app-tailscale" ]]; then
             printf "replace tailscale.com => %s/.app-tailscale\n" "$module_source" >> "$generated_dir/go.mod"
+            printf 'replace github.com/tailscale/wireguard-go => %s/.app-wireguard\n' "$module_source" >> "$generated_dir/go.mod"
         fi
     fi
 

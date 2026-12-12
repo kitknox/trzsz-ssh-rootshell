@@ -111,6 +111,7 @@ type tailnetBackend interface {
 	// isn't reached through the tailnet.
 	resolve(ctx context.Context, host string) (netip.Addr, bool)
 	dialTCP(ctx context.Context, dst netip.AddrPort) (net.Conn, error)
+	dialExitTCP(ctx context.Context, nodeID, host string, port uint16) (net.Conn, error)
 	// dialUDP returns a connection that keeps datagram boundaries. A
 	// localPort > 0 binds that port on this node.
 	dialUDP(ctx context.Context, dst netip.AddrPort, localPort uint16) (net.Conn, error)
@@ -281,6 +282,25 @@ func TailnetDialTCP(host string, port int, timeoutMs int) (int, error) {
 		return -1, fmt.Errorf("dial %s over Tailscale: %w", dst, err)
 	}
 	return streamFD(conn)
+}
+
+// TailnetDialExitTCP pins one stream, including its DNS lookup, to a stable
+// exit node ID. It never changes engine preferences or dials via the OS.
+func TailnetDialExitTCP(nodeID, host string, port, timeoutMs int) (int, error) {
+	if nodeID == "" || host == "" || port < 1 || port > 65535 {
+		return -1, errors.New("invalid Tailscale exit node or destination")
+	}
+	b := currentTailnetBackend()
+	if b == nil || !b.running() {
+		return -1, errTailnetNotRunning
+	}
+	ctx, cancel := timeoutContext(timeoutMs)
+	defer cancel()
+	c, err := b.dialExitTCP(ctx, nodeID, strings.Trim(host, "[]"), uint16(port))
+	if err != nil {
+		return -1, err
+	}
+	return streamFD(c)
 }
 
 // TailnetDialUDP opens a UDP flow to host:remotePort over the tailnet and

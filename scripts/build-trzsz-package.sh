@@ -64,7 +64,8 @@ import hashlib, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 h = hashlib.sha256()
 paths = [root / 'go.mod', root / 'go.sum', root / 'vpntunnel/go.mod', root / 'vpntunnel/go.sum']
-paths.append(root / 'scripts/_app-tailscale/mem_ios.go')
+paths += [p for p in (root / 'scripts/_app-tailscale').iterdir() if p.is_file()]
+paths += list((root / 'vpntunnel/tsengine').glob('*.go'))
 paths += list((root / 'iosbridge').glob('*.go')) + list((root / 'vpntunnel').glob('*.go'))
 for path in sorted(paths):
     h.update(str(path.relative_to(root)).encode())

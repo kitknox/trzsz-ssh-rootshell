@@ -111,6 +111,7 @@ type Config struct {
 
 // Engine is a running Tailscale backend.
 type Engine struct {
+	exits      exitFlows
 	LB         *ipnlocal.LocalBackend
 	Dialer     *tsdial.Dialer
 	Netstack   *netstack.Impl
