@@ -3,12 +3,12 @@ module github.com/trzsz/trzsz-ssh/vpntunnel
 go 1.27.4
 
 require (
-	github.com/tailscale/wireguard-go v0.0.0-20261121000637-a8c4fbf26d6c
+	github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889
 	github.com/trzsz/tsshd v0.1.11-0.20261031085943-cc599b2bf6e6
 	golang.org/x/mobile v0.0.0-20260204172633-1dceadbbeea3
 	golang.org/x/net v0.62.0
 	gvisor.dev/gvisor v0.0.0-20261117040555-0303b2605d5e
-	tailscale.com v1.106.3
+	tailscale.com v1.106.7
 )
 
 replace github.com/trzsz/tsshd => github.com/kitknox/tsshd-rootshell v0.0.0-20261123001659-269df07a4810
@@ -25,7 +25,7 @@ require (
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/coder/websocket v1.8.15 // indirect
 	github.com/creachadair/msync v0.10.1 // indirect
-	github.com/creack/pty v1.1.24 // indirect
+	github.com/creack/pty v1.1.25-0.20260601142114-9246436fffe8 // indirect
 	github.com/dblohm7/wingoes v0.0.0-20260526185140-fb298caac7ca // indirect
 	github.com/fxamacker/cbor/v2 v2.9.3 // indirect
 	github.com/gaissmai/bart v0.29.0 // indirect
