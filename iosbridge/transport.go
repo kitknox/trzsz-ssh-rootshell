@@ -399,7 +399,7 @@ func (t *Transport) SetHealthNotifier(n HealthNotifier) {
 		return
 	}
 	t.healthHooked = true
-	notify := func(timeout bool) {
+	report := newHealthReporter(t.client.IsConnectionLost, func(timeout bool) {
 		if t.closed.Load() {
 			return
 		}
@@ -415,11 +415,8 @@ func (t *Transport) SetHealthNotifier(n HealthNotifier) {
 		} else {
 			hn.OnHealthRecovered(lastActive)
 		}
-	}
-	t.client.OnHealthEvent(
-		func() { notify(true) },
-		func() { notify(false) },
-	)
+	})
+	t.client.OnHealthEvent(report.changed, report.changed)
 }
 
 // ConnectTransport establishes a KCP/QUIC transport connection.
@@ -737,6 +734,22 @@ func (t *Transport) IsTimeout() bool {
 	}
 	now := time.Now().UnixMilli()
 	return (now - lastActive) > heartbeatMs
+}
+
+// Wake tells the transport that the app was suspended, or with pathChanged that
+// the network changed, so it checks its path now instead of when its timers run
+// out. A path that still works is kept. Returns without waiting for the network.
+func (t *Transport) Wake(pathChanged bool) {
+	if t.closed.Load() {
+		return
+	}
+	t.client.Wake(pathChanged)
+}
+
+// IsConnectionLost returns true while tsshd is reconnecting. After Wake that can
+// be so although GetLastActiveTime is recent.
+func (t *Transport) IsConnectionLost() bool {
+	return t.client.IsConnectionLost()
 }
 
 // GetLastReconnectError returns the last error encountered during reconnection.

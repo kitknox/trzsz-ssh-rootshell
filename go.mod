@@ -124,6 +124,6 @@ require (
 	gvisor.dev/gvisor v0.0.0-20261117040555-0303b2605d5e // indirect
 )
 
-replace github.com/trzsz/tsshd => github.com/kitknox/tsshd-rootshell v0.0.0-20261123001659-269df07a4810
+replace github.com/trzsz/tsshd => github.com/kitknox/tsshd-rootshell v0.0.0-20261226141727-6de2d760eeb7
 
 replace github.com/trzsz/trzsz-ssh/vpntunnel => ./vpntunnel
