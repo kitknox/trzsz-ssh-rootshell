@@ -63,7 +63,7 @@ func TestWireguardDevice(t *testing.T) {
 		}
 	}
 	for range 2 {
-		if err := e.ResetSockets(); err != nil {
+		if err := e.ResetSockets(0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -82,7 +82,7 @@ func TestResetSocketsConcurrentRebind(t *testing.T) {
 	e, _ := newFakeEngine(t, func(string, ...any) {})
 	for i := range 60 {
 		done := make(chan error, 1)
-		go func() { done <- e.ResetSockets() }()
+		go func() { done <- e.ResetSockets(0) }()
 		select {
 		case err := <-done:
 			if err != nil {
@@ -102,7 +102,7 @@ func TestResetSocketsAfterClose(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	e.ctx = ctx
-	if err := e.ResetSockets(); err != nil {
+	if err := e.ResetSockets(0); err != nil {
 		t.Fatal(err)
 	}
 }

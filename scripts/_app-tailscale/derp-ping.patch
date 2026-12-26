@@ -1,0 +1,12 @@
+--- wgengine/magicsock/derp.go
++++ wgengine/magicsock/derp.go
+@@ -932,6 +932,9 @@
+ 			if err := dc.Ping(ctx); err != nil {
+ 				c.mu.Lock()
+ 				defer c.mu.Unlock()
++				if cur, ok := c.activeDerp[regionID]; !ok || cur.c != dc {
++					return // replaced while the ping was out
++				}
+ 				c.closeOrReconnectDERPLocked(regionID, "rebind-ping-fail")
+ 				return
+ 			}

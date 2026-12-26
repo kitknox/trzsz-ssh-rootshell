@@ -26,6 +26,8 @@ SOFTWARE.
 
 package iosbridge
 
+import "time"
+
 const tailnetBuilt = false
 
 func startTailnetBackend(tailnetConfig, TailnetStateStore, TailnetCallback) (tailnetBackend, error) {
@@ -34,4 +36,4 @@ func startTailnetBackend(tailnetConfig, TailnetStateStore, TailnetCallback) (tai
 
 func tailnetDefaultInterfaceChanged(string) {}
 
-func tailnetResetSockets() error { return nil }
+func tailnetResetSockets(time.Duration) error { return nil }

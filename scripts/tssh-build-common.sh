@@ -140,6 +140,8 @@ tssh_use_app_tailscale() {
     chmod -R u+w "$copy"
     cp "$replacement" "$copy/$target"
     cp "$(dirname "$replacement")/exit_node.go" "$copy/ipn/ipnlocal/"
+    # A failed ping of an old relay connection must not close its replacement.
+    patch -s -F0 -d "$copy" -p0 < "$(dirname "$replacement")/derp-ping.patch" || tssh_error "Tailscale relay ping patch failed"
 
     # Only the in-app engine installs the bidirectional TCP flow lookup.
     # Patch a disposable copy, never the shared Go module cache.

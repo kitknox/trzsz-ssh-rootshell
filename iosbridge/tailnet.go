@@ -61,12 +61,12 @@ func tailnetDefaultInterfaceChanged(name string) {
 	}
 }
 
-func tailnetResetSockets() error {
+func tailnetResetSockets(away time.Duration) error {
 	b, ok := currentTailnetBackend().(*inAppTailnet)
 	if !ok {
 		return nil
 	}
-	if err := b.core.ResetSockets(); err != nil {
+	if err := b.core.ResetSockets(away); err != nil {
 		if errors.Is(err, tsengine.ErrResetStuck) {
 			return errors.New(TailnetResetStuck)
 		}

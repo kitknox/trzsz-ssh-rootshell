@@ -37,9 +37,11 @@ import (
 	"github.com/tailscale/wireguard-go/device"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"tailscale.com/derp"
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/magicsock"
 	"tailscale.com/wgengine/netstack"
+	"tailscale.com/wgengine/wgint"
 )
 
 // udpReceiveBuffer holds a full tsshd KCP window (1024 packets). gVisor's
@@ -59,8 +61,9 @@ const (
 // receive loops. iOS reclaims a suspended app's sockets; the loops exit on
 // the read error and Tailscale never restarts them, leaving peers on DERP.
 // Only the bind restarts: Down/Up would also stop every peer and drop its
-// session, staging all traffic behind fresh handshakes.
-func (e *Engine) ResetSockets() error {
+// session, staging all traffic behind fresh handshakes. away is how long the
+// app was in the background.
+func (e *Engine) ResetSockets(away time.Duration) error {
 	if !e.resetMu.TryLock() {
 		e.logf("socket reset already running")
 		return nil
@@ -83,6 +86,14 @@ func (e *Engine) ResetSockets() error {
 	}) {
 		return ErrResetStuck
 	}
+	if away >= derp.KeepAlive {
+		// A relay connection this old may be dead, which Rebind takes 3 s to
+		// notice. A ping of it that is already out leaves the new one alone only
+		// with scripts/_app-tailscale/derp-ping.patch.
+		if err := e.magic.DebugBreakDERPConns(); err != nil {
+			e.logf("relay reconnect: %v", err)
+		}
+	}
 	e.magic.Rebind()
 	var openErr error
 	if !e.await("bind open", false, func() { openErr = dev.BindUpdate() }) {
@@ -91,9 +102,68 @@ func (e *Engine) ResetSockets() error {
 	if openErr != nil {
 		return fmt.Errorf("bind open: %w", openErr)
 	}
+	e.renewSessions(start, true)
+	go e.repeatRenewal(start)
 	e.magic.ReSTUN("rootshell-foreground")
+	if e.NetMon != nil {
+		// Notices another Wi-Fi network, whose interface has the same name.
+		e.NetMon.Poll()
+	}
 	e.logf("reset sockets in %v", time.Since(start).Round(time.Millisecond))
 	return nil
+}
+
+// renewSessions starts a handshake with every peer that had a session before
+// since. WireGuard would keep using a session its peer has dropped: Go's
+// monotonic clock stops while the device sleeps, so the keys look young, and
+// 15 s pass before the silence makes it try new ones. It reports whether a
+// peer that needs new keys is still without them.
+func (e *Engine) renewSessions(since time.Time, first bool) (pending bool) {
+	dev, err := wireguardDevice(e.wg)
+	if err != nil {
+		return false
+	}
+	for _, k := range e.peerKeys() {
+		p, ok := dev.LookupActivePeer(k)
+		if !ok {
+			continue
+		}
+		// Wall clock: it counts the sleep.
+		last := wgint.PeerOf(p).LastHandshake()
+		if last.IsZero() || last.After(since) {
+			continue
+		}
+		expired := since.Sub(last) >= device.RejectAfterTime
+		if expired {
+			// Holds packets back for the new keys, and lifts the 5 s limit
+			// between handshakes: the last one may have gone nowhere.
+			p.ExpireCurrentKeypairs()
+			pending = true
+		}
+		// A session that is still good carries traffic meanwhile.
+		if expired || first {
+			if err := p.SendHandshakeInitiation(false); err != nil {
+				e.logf("renew session: %v", err)
+			}
+		}
+	}
+	return pending
+}
+
+// repeatRenewal covers a handshake lost while the relay reconnects or the
+// network settles; WireGuard itself would wait 5 s. The pauses grow so that a
+// slow link can finish one.
+func (e *Engine) repeatRenewal(since time.Time) {
+	for _, pause := range []time.Duration{time.Second, 2 * time.Second} {
+		select {
+		case <-e.ctx.Done():
+			return
+		case <-time.After(pause):
+		}
+		if !e.renewSessions(since, false) {
+			return
+		}
+	}
 }
 
 // await runs fn and reports whether it returned in time. With unstick it

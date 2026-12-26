@@ -355,8 +355,9 @@ const tailnetPacketSize = 1200
 
 // useTailnetForTransport sends tsshd's UDP/TCP path over the tailnet whenever
 // the engine reaches the host. Every (re)connect routes again, so a session
-// created before the engine came up moves onto it at its next reconnect.
-func useTailnetForTransport(opts *tsshd.UdpClientOptions, host string) {
+// created before the engine came up moves onto it at its next reconnect. used
+// is set once a path has gone over the tailnet.
+func useTailnetForTransport(opts *tsshd.UdpClientOptions, host string, used *atomic.Bool) {
 	if !tailnetBuilt {
 		return
 	}
@@ -377,6 +378,7 @@ func useTailnetForTransport(opts *tsshd.UdpClientOptions, host string) {
 			if !ok {
 				return nil, nil // the OS dial
 			}
+			used.Store(true)
 			dst := netip.AddrPortFrom(ip, uint16(port))
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
@@ -404,9 +406,10 @@ const TailnetResetStuck = "tailscale socket reset is stuck"
 
 // TailnetResetSockets restarts the engine's UDP sockets. Call it when the app
 // returns from the background: iOS may have reclaimed them while suspended,
-// which leaves every peer relayed over DERP. Open connections survive.
-func TailnetResetSockets() error {
-	return tailnetResetSockets()
+// which leaves every peer relayed over DERP. Open connections survive. It also
+// renews what died meanwhile; awayMs is how long the app was away.
+func TailnetResetSockets(awayMs int64) error {
+	return tailnetResetSockets(time.Duration(awayMs) * time.Millisecond)
 }
 
 // TailnetTraffic returns byte and connection counts for rootshell's own

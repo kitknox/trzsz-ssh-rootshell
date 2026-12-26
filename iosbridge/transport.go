@@ -285,6 +285,9 @@ type Transport struct {
 	mu     sync.Mutex
 	closed atomic.Bool
 
+	// Shared with the jump transport this one runs through, if any.
+	usesTailnet *atomic.Bool
+
 	// Callback for state changes
 	stateCallback TransportStateCallback
 
@@ -457,6 +460,10 @@ func connectTransport(config *TransportConfig, proxy *Transport) (*Transport, er
 	transport := &Transport{
 		config:        config,
 		stateCallback: &noOpTransportStateCallback{},
+		usesTailnet:   new(atomic.Bool),
+	}
+	if proxy != nil {
+		transport.usesTailnet = proxy.usesTailnet
 	}
 
 	serverInfo := config.toServerInfo()
@@ -512,7 +519,7 @@ func connectTransport(config *TransportConfig, proxy *Transport) (*Transport, er
 	}
 	opts.ShouldPauseReconnect = shouldPauseReconnect
 	if proxy == nil {
-		useTailnetForTransport(opts, config.Host)
+		useTailnetForTransport(opts, config.Host, transport.usesTailnet)
 	}
 	if proxy != nil {
 		opts.ProxyClient = proxy.client
@@ -745,6 +752,11 @@ func (t *Transport) Wake(pathChanged bool) {
 	}
 	t.client.Wake(pathChanged)
 }
+
+// UsesTailnet reports whether the transport, or the jump transport it runs
+// through, has gone over in-app Tailscale. It stays true: a reconnect while the
+// engine is down does not.
+func (t *Transport) UsesTailnet() bool { return t.usesTailnet.Load() }
 
 // IsConnectionLost returns true while tsshd is reconnecting. After Wake that can
 // be so although GetLastActiveTime is recent.
