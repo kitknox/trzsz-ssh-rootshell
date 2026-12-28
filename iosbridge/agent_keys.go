@@ -7,12 +7,14 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// The composite ML-DSA key types. Swift signs with them, but x/crypto/ssh
-// cannot parse them, nor any certificate that holds or is issued by one.
+// The key types only Swift understands: composite ML-DSA keys and P-384
+// security keys. Swift signs with them, but x/crypto/ssh cannot parse them,
+// nor any certificate that holds or is issued by one.
 const (
 	keyAlgoMLDSA44Ed25519       = "ssh-mldsa44-ed25519"
 	keyAlgoMLDSA44Ed25519Legacy = "ssh-mldsa44-ed25519@openssh.com"
 	keyAlgoMLDSA87P384          = "ssh-mldsa87-p384"
+	keyAlgoSKECDSA384           = "sk-ecdsa-sha2-nistp384@openssh.com"
 
 	mldsa44PublicKeyLen = 1312
 	mldsa87PublicKeyLen = 2592
@@ -27,22 +29,23 @@ type certKeyLayout struct {
 }
 
 var certKeyLayouts = map[string]certKeyLayout{
-	ssh.CertAlgoED25519v01:                     {ssh.KeyAlgoED25519, 1},
-	ssh.CertAlgoECDSA256v01:                    {ssh.KeyAlgoECDSA256, 2},
-	ssh.CertAlgoECDSA384v01:                    {ssh.KeyAlgoECDSA384, 2},
-	ssh.CertAlgoECDSA521v01:                    {ssh.KeyAlgoECDSA521, 2},
-	ssh.CertAlgoRSAv01:                         {ssh.KeyAlgoRSA, 2},
-	ssh.CertAlgoSKED25519v01:                   {ssh.KeyAlgoSKED25519, 2},
-	ssh.CertAlgoSKECDSA256v01:                  {ssh.KeyAlgoSKECDSA256, 3},
-	"ssh-mldsa44-ed25519-cert":                 {keyAlgoMLDSA44Ed25519, 1},
-	"ssh-mldsa44-ed25519-cert-v01@openssh.com": {keyAlgoMLDSA44Ed25519Legacy, 1},
-	"ssh-mldsa87-p384-cert":                    {keyAlgoMLDSA87P384, 1},
+	ssh.CertAlgoED25519v01:                        {ssh.KeyAlgoED25519, 1},
+	ssh.CertAlgoECDSA256v01:                       {ssh.KeyAlgoECDSA256, 2},
+	ssh.CertAlgoECDSA384v01:                       {ssh.KeyAlgoECDSA384, 2},
+	ssh.CertAlgoECDSA521v01:                       {ssh.KeyAlgoECDSA521, 2},
+	ssh.CertAlgoRSAv01:                            {ssh.KeyAlgoRSA, 2},
+	ssh.CertAlgoSKED25519v01:                      {ssh.KeyAlgoSKED25519, 2},
+	ssh.CertAlgoSKECDSA256v01:                     {ssh.KeyAlgoSKECDSA256, 3},
+	"ssh-mldsa44-ed25519-cert":                    {keyAlgoMLDSA44Ed25519, 1},
+	"ssh-mldsa44-ed25519-cert-v01@openssh.com":    {keyAlgoMLDSA44Ed25519Legacy, 1},
+	"ssh-mldsa87-p384-cert":                       {keyAlgoMLDSA87P384, 1},
+	"sk-ecdsa-sha2-nistp384-cert-v01@openssh.com": {keyAlgoSKECDSA384, 3},
 }
 
 // identityFormat returns the algorithm name of an agent identity blob, or ""
 // for one to leave out of the list. A remote ssh abandons the whole identity
 // list on a malformed key of a type it knows, so every blob is checked: by
-// x/crypto/ssh where it can parse the key, and structurally here for composite
+// x/crypto/ssh where it can parse the key, and structurally here for Swift-only
 // keys and the certificates that involve them. Certificate signatures are not
 // verified, as they are not for the types x/crypto/ssh parses.
 func identityFormat(blob []byte) string {
@@ -54,18 +57,18 @@ func identityFormat(blob []byte) string {
 		return ""
 	}
 	if _, isCert := certKeyLayouts[string(format)]; isCert {
-		if !validCompositeCertificateBody(string(format), body) {
+		if !validSwiftOnlyCertificateBody(string(format), body) {
 			return ""
 		}
-	} else if !isCompositeKeyFormat(string(format)) || !validPlainKey(blob) {
+	} else if !isSwiftOnlyKeyFormat(string(format)) || !validPlainKey(blob) {
 		return ""
 	}
 	return string(format)
 }
 
-func isCompositeKeyFormat(format string) bool {
+func isSwiftOnlyKeyFormat(format string) bool {
 	switch format {
-	case keyAlgoMLDSA44Ed25519, keyAlgoMLDSA44Ed25519Legacy, keyAlgoMLDSA87P384:
+	case keyAlgoMLDSA44Ed25519, keyAlgoMLDSA44Ed25519Legacy, keyAlgoMLDSA87P384, keyAlgoSKECDSA384:
 		return true
 	}
 	return false
@@ -93,8 +96,19 @@ func validPlainKey(blob []byte) bool {
 		if !ok || len(rest) != 0 {
 			return false
 		}
-		_, err := ecdh.P384().NewPublicKey(point)
-		return err == nil
+		return validP384Point(point)
+	case keyAlgoSKECDSA384:
+		// string curve, string Q, string application
+		curve, rest, ok := readSSHString(body)
+		if !ok || string(curve) != "nistp384" {
+			return false
+		}
+		point, rest, ok := readSSHString(rest)
+		if !ok || !validP384Point(point) {
+			return false
+		}
+		_, rest, ok = readSSHString(rest)
+		return ok && len(rest) == 0
 	}
 	pubKey, err := ssh.ParsePublicKey(blob)
 	if err != nil {
@@ -104,11 +118,16 @@ func validPlainKey(blob []byte) bool {
 	return !isCert
 }
 
-// validCompositeCertificateBody walks an OpenSSH certificate after its type
+func validP384Point(point []byte) bool {
+	_, err := ecdh.P384().NewPublicKey(point)
+	return err == nil
+}
+
+// validSwiftOnlyCertificateBody walks an OpenSSH certificate after its type
 // name (see PROTOCOL.certkeys), checking the key it holds and its issuer's
 // key. It only accepts a certificate one of those keys makes unparseable to
 // x/crypto/ssh; for any other, that parser's verdict stands.
-func validCompositeCertificateBody(format string, body []byte) bool {
+func validSwiftOnlyCertificateBody(format string, body []byte) bool {
 	layout := certKeyLayouts[format]
 	_, rest, ok := readSSHString(body) // nonce
 	if !ok {
@@ -159,7 +178,7 @@ func validCompositeCertificateBody(format string, body []byte) bool {
 		return false
 	}
 	issuerFormat, _, _ := readSSHString(signatureKey)
-	if !isCompositeKeyFormat(layout.plain) && !isCompositeKeyFormat(string(issuerFormat)) {
+	if !isSwiftOnlyKeyFormat(layout.plain) && !isSwiftOnlyKeyFormat(string(issuerFormat)) {
 		return false
 	}
 	signature, rest, ok := readSSHString(rest)

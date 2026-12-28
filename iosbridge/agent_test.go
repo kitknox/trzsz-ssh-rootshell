@@ -33,7 +33,8 @@ func (c *stubAgentCallback) SignData(publicKeyBlob []byte, data []byte, flags in
 
 // fixtureBlob reads the key blob of a testdata public key or certificate
 // line. The files were written by ssh-keygen from OpenSSH's main branch; a
-// name like k87-by-caed-cert.pub is the k87 key certified by the caed CA.
+// name like k87-by-caed-cert.pub is the k87 key certified by the caed CA. The
+// sk384 pair is ecdsa384_sk1 from OpenSSH's own unit tests.
 func fixtureBlob(t *testing.T, name string) []byte {
 	t.Helper()
 	line, err := os.ReadFile(filepath.Join("testdata", name))
@@ -82,6 +83,9 @@ func TestIdentityFormatAcceptsWellFormedIdentities(t *testing.T) {
 		"k87-by-caed-cert.pub": "ssh-mldsa87-p384-cert",
 		"k87-by-ca87-cert.pub": "ssh-mldsa87-p384-cert",
 		"k44-by-ca87-cert.pub": "ssh-mldsa44-ed25519-cert",
+		// A P-384 security key, plain and certified by a classic CA.
+		"sk384.pub":      "sk-ecdsa-sha2-nistp384@openssh.com",
+		"sk384-cert.pub": "sk-ecdsa-sha2-nistp384-cert-v01@openssh.com",
 	} {
 		if got := identityFormat(fixtureBlob(t, name)); got != format {
 			t.Errorf("%s: expected %q, got %q", name, format, got)
@@ -97,6 +101,10 @@ func TestIdentityFormatRejectsMalformedIdentities(t *testing.T) {
 	edByCA87 := fixtureBlob(t, "ed-by-ca87-cert.pub")
 	k87ByCAEd := fixtureBlob(t, "k87-by-caed-cert.pub")
 	k87ByCA87 := fixtureBlob(t, "k87-by-ca87-cert.pub")
+
+	sk384 := fixtureBlob(t, "sk384.pub")
+	sk384Cert := fixtureBlob(t, "sk384-cert.pub")
+	sk384Point := sk384[len(sk384)-4-len("ssh:")-97 : len(sk384)-4-len("ssh:")]
 
 	name87 := sshString([]byte("ssh-mldsa87-p384"))
 	name44 := sshString([]byte("ssh-mldsa44-ed25519"))
@@ -115,6 +123,13 @@ func TestIdentityFormatRejectsMalformedIdentities(t *testing.T) {
 		"mldsa87 trailing":     append(bytes.Clone(k87), 0),
 		"mldsa44 short":        append(bytes.Clone(name44), sshString(bytes.Repeat([]byte{0x42}, 1343))...),
 		"mldsa44 trailing":     append(bytes.Clone(k44), 0),
+		"sk384 wrong curve":    bytes.Replace(sk384, sshString([]byte("nistp384")), sshString([]byte("nistp256")), 1),
+		"sk384 off curve":      corrupt(t, sk384, sk384Point),
+		"sk384 truncated":      sk384[:len(sk384)-1],
+		"sk384 no application": sk384[:len(sk384)-4-len("ssh:")],
+		"sk384 trailing":       append(bytes.Clone(sk384), 0),
+		"sk384 cert bad key":   corrupt(t, sk384Cert, sk384Point),
+		"sk384 cert trailing":  append(bytes.Clone(sk384Cert), 0),
 		"cert truncated":       edByCA87[:len(edByCA87)-1],
 		"cert trailing":        append(bytes.Clone(edByCA87), 0),
 		"cert bad issuer":      corrupt(t, edByCA87, ca87),
