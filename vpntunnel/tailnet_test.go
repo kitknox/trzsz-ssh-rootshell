@@ -447,7 +447,7 @@ func TestDNSExchangeKeepsTCP(t *testing.T) {
 	pinDirectTo(t, net.ParseIP("127.0.0.1"))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	resp, err := p.exchangeDNS(ctx, dnsQuery(t, "big.example.org.", dnsmessage.TypeA), false, true)
+	resp, err := p.exchangeDNS(ctx, dnsQuery(t, "big.example.org.", dnsmessage.TypeA), dnsDirect, true)
 	if err != nil {
 		t.Fatal(err)
 	}

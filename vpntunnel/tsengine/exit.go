@@ -3,10 +3,14 @@
 package tsengine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net"
 	"net/netip"
+	"net/url"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -16,9 +20,12 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"tailscale.com/net/dns/publicdns"
+	"tailscale.com/net/netx"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
+	"tailscale.com/types/dnstype"
 	"tailscale.com/types/ipproto"
 )
 
@@ -30,6 +37,74 @@ type exitLookup interface {
 }
 type flowDevice interface {
 	SetExitFlowLookup(func([]byte, bool) (device.NoisePublicKey, bool))
+}
+
+// dialSystem is the packet tunnel's SystemDial. iOS sends DNS over TCP and
+// HTTPS through it whatever the routes say, which would miss a resolver on the
+// tailnet and leak queries around an exit node. Control and DERP use system.
+func (e *Engine) dialSystem(system netx.DialFunc) netx.DialFunc {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dst, err := netip.ParseAddrPort(addr); err == nil && e.Dialer.UseNetstackForIP(dst.Addr()) && e.isResolver(dst) {
+			return e.Dialer.NetstackDialTCP(ctx, dst)
+		}
+		return system(ctx, network, addr)
+	}
+}
+
+// isResolver reports whether dst is a DNS server: by its port or a public DoH
+// address, or because the tailnet or exit node lists it.
+func (e *Engine) isResolver(dst netip.AddrPort) bool {
+	dst = netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
+	if dst.Port() == 53 {
+		return true
+	}
+	if _, _, ok := publicdns.DoHEndpointFromIP(dst.Addr()); ok && dst.Port() == 443 {
+		return true
+	}
+	nm := e.LB.NetMap()
+	if nm == nil {
+		return false
+	}
+	at := func(r *dnstype.Resolver) bool { return resolverAt(r, dst) }
+	if slices.ContainsFunc(nm.DNS.Resolvers, at) || slices.ContainsFunc(nm.DNS.FallbackResolvers, at) {
+		return true
+	}
+	for _, rs := range nm.DNS.Routes {
+		if slices.ContainsFunc(rs, at) {
+			return true
+		}
+	}
+	if prefs := e.LB.Prefs(); prefs.Valid() {
+		if peer, ok := nm.PeerWithStableID(prefs.ExitNodeID()); ok {
+			for _, r := range peer.ExitNodeDNSResolvers().All() {
+				if r.Valid() && at(r.AsStruct()) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// resolverAt reports whether the forwarder dials dst for r.
+func resolverAt(r *dnstype.Resolver, dst netip.AddrPort) bool {
+	if r == nil {
+		return false
+	}
+	if ipp, ok := r.IPPort(); ok {
+		return ipp == dst
+	}
+	u, err := url.Parse(r.Addr)
+	if err != nil || u.Scheme != "https" {
+		return false // http is an exit node's PeerAPI, never dialed here
+	}
+	if port := cmp.Or(u.Port(), "443"); port != strconv.Itoa(int(dst.Port())) {
+		return false
+	}
+	if ip, err := netip.ParseAddr(u.Hostname()); err == nil && ip.Unmap() == dst.Addr() {
+		return true
+	}
+	return slices.Contains(r.BootstrapResolution, dst.Addr()) || slices.Contains(publicdns.DoHIPsOfBase(r.Addr), dst.Addr())
 }
 
 var errNoExit = errors.New("Tailscale exit node is unavailable")

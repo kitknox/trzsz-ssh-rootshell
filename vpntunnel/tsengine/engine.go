@@ -51,6 +51,7 @@ import (
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/dns"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/netns"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsconst"
@@ -68,6 +69,8 @@ import (
 // it always starts a log uploader and keeps its own router and DNS
 // configurators.
 
+// maxStatusPeers caps the listed devices. Exit nodes don't count: Mullvad
+// alone adds over 500, and each must stay selectable.
 const maxStatusPeers = 500
 
 // StateStore persists the node's state (keys, profile). Swift backs it with
@@ -84,6 +87,9 @@ type Prefs struct {
 	AcceptRoutes     bool   `json:"acceptRoutes,omitempty"`
 	ExitNodeID       string `json:"exitNodeID,omitempty"`
 	ExitNodeAllowLAN bool   `json:"exitNodeAllowLAN,omitempty"`
+	// DisableDNS leaves the tailnet's DNS settings unused.
+	DisableDNS bool `json:"disableDNS,omitempty"`
+	ShieldsUp  bool `json:"shieldsUp,omitempty"` // refuse incoming connections
 }
 
 // Config starts an Engine. A nil Tun runs userspace netstack mode: no OS
@@ -132,6 +138,11 @@ type Engine struct {
 	authURL   string
 	lastErr   string
 	loginOnce bool // StartLoginInteractive already asked for this NeedsLogin
+	// loggingOut holds back that request; Logout makes it, once the new
+	// profile has its server.
+	loggingOut bool
+	controlURL string
+	prefs      Prefs
 
 	stateVersion atomic.Int64
 	closers      []func()
@@ -230,29 +241,38 @@ func Start(conf Config) (_ *Engine, reterr error) {
 		}
 		ns.ProcessLocalIPs = true
 		ns.ProcessSubnets = true
-		dialer.UseNetstackForIP = func(ip netip.Addr) bool {
-			_, ok := e.LB.PeerForIP(ip)
-			return ok
-		}
-		dialer.NetstackDialTCP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
-			c, err := ns.DialContextTCPWithBind(ctx, e.SelfAddr(dst.Addr().Is4()), dst)
-			if err != nil {
-				return nil, err // not a typed nil
-			}
-			return c, nil
-		}
-		dialer.NetstackDialUDP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
-			c, err := ns.DialContextUDPWithBind(ctx, e.SelfAddr(dst.Addr().Is4()), dst)
-			if err != nil {
-				return nil, err
-			}
-			return c, nil
-		}
 	} else {
-		// Netstack only answers 100.100.100.100 (MagicDNS); tailnet traffic
-		// stays raw through the TUN.
+		// Netstack only answers 100.100.100.100 (MagicDNS) and carries the
+		// resolver's own dials; tailnet traffic stays raw through the TUN.
 		ns.ProcessLocalIPs = false
 		ns.ProcessSubnets = false
+		ns.CheckLocalTransportEndpoints = true
+		dialer.SetSystemDialer(e.dialSystem(netns.NewDialer(logf, netMon).DialContext))
+	}
+	// The network extension's own sockets can't use its tunnel, so what
+	// Tailscale dials on the tailnet or through an exit node goes here too.
+	// A chosen exit node that is gone has no peer: WireGuard then drops the
+	// dial, where an OS socket would send DNS around it.
+	dialer.UseNetstackForIP = func(ip netip.Addr) bool {
+		if _, ok := e.LB.PeerForIP(ip); ok {
+			return true
+		}
+		prefs := e.LB.Prefs()
+		return prefs.Valid() && prefs.ExitNodeID() != ""
+	}
+	dialer.NetstackDialTCP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+		c, err := ns.DialContextTCPWithBind(ctx, e.SelfAddr(dst.Addr().Is4()), dst)
+		if err != nil {
+			return nil, err // not a typed nil
+		}
+		return c, nil
+	}
+	dialer.NetstackDialUDP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+		c, err := ns.DialContextUDPWithBind(ctx, e.SelfAddr(dst.Addr().Is4()), dst)
+		if err != nil {
+			return nil, err
+		}
+		return c, nil
 	}
 
 	sys.Set(ipn.StateStore(&stateStore{s: conf.Store, version: &e.stateVersion}))
@@ -280,13 +300,8 @@ func Start(conf Config) (_ *Engine, reterr error) {
 		}
 	}
 
-	prefs := ipn.NewPrefs()
-	prefs.ControlURL = conf.ControlURL
-	prefs.Hostname = conf.Prefs.Hostname
-	prefs.WantRunning = true
-	prefs.RouteAll = conf.Prefs.AcceptRoutes
-	prefs.CorpDNS = true
-	opts := ipn.Options{UpdatePrefs: prefs}
+	e.controlURL, e.prefs = conf.ControlURL, conf.Prefs
+	opts := ipn.Options{UpdatePrefs: e.profilePrefs()}
 	// Only a new node sends the key: a one-time key is spent after it.
 	if lb.CurrentProfile().ID() == "" {
 		opts.AuthKey = conf.AuthKey
@@ -332,22 +347,45 @@ func (e *Engine) Registered() bool { return e.LB.StatusWithoutPeers().HaveNodeKe
 // Context ends when the engine closes.
 func (e *Engine) Context() context.Context { return e.ctx }
 
-// SetPrefs applies the user's preferences. The exit node is only honoured in
-// userspace mode; the packet tunnel has no default route to give it.
+// profilePrefs are the preferences a new profile starts with.
+func (e *Engine) profilePrefs() *ipn.Prefs {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	prefs := ipn.NewPrefs()
+	prefs.ControlURL = e.controlURL
+	prefs.Hostname = e.prefs.Hostname
+	prefs.WantRunning = true
+	prefs.RouteAll = e.prefs.AcceptRoutes
+	prefs.CorpDNS = !e.prefs.DisableDNS
+	prefs.ShieldsUp = e.prefs.ShieldsUp
+	return prefs
+}
+
+// SetPrefs applies the user's preferences. With a packet tunnel, LAN access
+// is the Router's to apply: Tailscale is always told to allow it, so the LAN
+// arrives as LocalRoutes, apart from tailnet routes, and follows the network.
 func (e *Engine) SetPrefs(p Prefs) error {
-	mp := &ipn.MaskedPrefs{
-		Prefs:          ipn.Prefs{Hostname: p.Hostname, RouteAll: p.AcceptRoutes, CorpDNS: true, WantRunning: true},
-		HostnameSet:    p.Hostname != "",
-		RouteAllSet:    true,
-		CorpDNSSet:     true,
-		WantRunningSet: true,
+	_, err := e.LB.EditPrefs(&ipn.MaskedPrefs{
+		Prefs: ipn.Prefs{
+			Hostname: p.Hostname, RouteAll: p.AcceptRoutes, CorpDNS: !p.DisableDNS, WantRunning: true,
+			ShieldsUp:              p.ShieldsUp,
+			ExitNodeID:             tailcfg.StableNodeID(p.ExitNodeID),
+			ExitNodeAllowLANAccess: p.ExitNodeAllowLAN || !e.Userspace,
+		},
+		HostnameSet:               p.Hostname != "",
+		RouteAllSet:               true,
+		CorpDNSSet:                true,
+		ShieldsUpSet:              true,
+		WantRunningSet:            true,
+		ExitNodeIDSet:             true,
+		ExitNodeIPSet:             true,
+		ExitNodeAllowLANAccessSet: true,
+	})
+	if err == nil {
+		e.mu.Lock()
+		e.prefs = p
+		e.mu.Unlock()
 	}
-	if e.Userspace {
-		mp.ExitNodeID = tailcfg.StableNodeID(p.ExitNodeID)
-		mp.ExitNodeAllowLANAccess = p.ExitNodeAllowLAN
-		mp.ExitNodeIDSet, mp.ExitNodeIPSet, mp.ExitNodeAllowLANAccessSet = true, true, true
-	}
-	_, err := e.LB.EditPrefs(mp)
 	return err
 }
 
@@ -357,8 +395,8 @@ func (e *Engine) onNotify(n *ipn.Notify) bool {
 	if n.State != nil {
 		e.state = *n.State
 		if e.state == ipn.NeedsLogin {
-			login = !e.loginOnce
-			e.loginOnce = true
+			login = !e.loginOnce && !e.loggingOut
+			e.loginOnce = e.loginOnce || login
 		} else {
 			e.loginOnce = false
 		}
@@ -417,11 +455,25 @@ func (e *Engine) Login() error {
 	return e.LB.StartLoginInteractive(e.ctx)
 }
 
-// Logout logs the node out and forgets its keys.
+// Logout logs the node out and forgets its keys. The next login uses the same
+// control server: the backend's fresh profile would go to Tailscale's.
 func (e *Engine) Logout() error {
 	ctx, cancel := context.WithTimeout(e.ctx, 15*time.Second)
 	defer cancel()
-	return e.LB.Logout(ctx, ipnauth.Self)
+	e.mu.Lock()
+	e.loggingOut = true
+	e.mu.Unlock()
+	err := e.LB.Logout(ctx, ipnauth.Self)
+	if err == nil {
+		err = e.LB.Start(ipn.Options{UpdatePrefs: e.profilePrefs()})
+	}
+	e.mu.Lock()
+	e.loggingOut, e.loginOnce, e.authURL = false, err == nil, ""
+	e.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return e.LB.StartLoginInteractive(e.ctx)
 }
 
 // SelfAddr is this node's tailnet address of the given family, from the
@@ -451,6 +503,12 @@ type Peer struct {
 	IPs            []string `json:"ips,omitempty"`
 	Online         bool     `json:"online"`
 	ExitNodeOption bool     `json:"exitNodeOption,omitempty"`
+	// User is the owner's login name, or the sharer's; empty with Tags.
+	User string   `json:"user,omitempty"`
+	Tags []string `json:"tags,omitempty"`
+	// Country and City are set for location-based exit nodes, like Mullvad's.
+	Country string `json:"country,omitempty"`
+	City    string `json:"city,omitempty"`
 	// Version is the peer's Tailscale release, like "1.106.3".
 	// Tailscale's control server leaves it out for peers; CapVersion always comes.
 	Version string `json:"version,omitempty"`
@@ -485,7 +543,7 @@ type Status struct {
 	Version string `json:"version,omitempty"`
 }
 
-func toPeer(ps *ipnstate.PeerStatus, online bool) Peer {
+func toPeer(st *ipnstate.Status, ps *ipnstate.PeerStatus, online bool) Peer {
 	p := Peer{
 		ID:             string(ps.ID),
 		Name:           ps.HostName,
@@ -494,13 +552,20 @@ func toPeer(ps *ipnstate.PeerStatus, online bool) Peer {
 		Online:         online,
 		ExitNodeOption: ps.ExitNodeOption,
 	}
+	if l := ps.Location; l != nil && ps.ExitNodeOption {
+		p.Country, p.City = l.Country, l.City
+	} else if ps.IsTagged() {
+		p.Tags = ps.Tags.AsSlice()
+	} else {
+		p.User = st.User[cmp.Or(ps.AltSharerUserID, ps.UserID)].LoginName
+	}
 	for _, ip := range ps.TailscaleIPs {
 		p.IPs = append(p.IPs, ip.String())
 	}
 	return p
 }
 
-// Status reports the node, its peers (online first, capped) and the exit node.
+// Status reports the node, its peers (see listedPeers) and the exit node.
 func (e *Engine) Status() Status {
 	st := e.LB.Status()
 	e.mu.Lock()
@@ -516,7 +581,7 @@ func (e *Engine) Status() Status {
 		out.MagicDNSSuffix = t.MagicDNSSuffix
 	}
 	if s := st.Self; s != nil {
-		p := toPeer(s, true)
+		p := toPeer(st, s, true)
 		out.Self = &p
 	}
 	if x := st.ExitNodeStatus; x != nil {
@@ -532,12 +597,18 @@ func (e *Engine) Status() Status {
 	}
 	out.PeersTotal = len(st.Peer)
 	for k, ps := range st.Peer {
-		p := toPeer(ps, ps.Online)
+		p := toPeer(st, ps, ps.Online)
 		node, ok := nodes[k]
 		addSessionInfo(&p, ps, node, ok)
 		out.Peers = append(out.Peers, p)
 	}
-	slices.SortFunc(out.Peers, func(a, b Peer) int {
+	out.Peers = listedPeers(out.Peers)
+	return out
+}
+
+// listedPeers sorts peers online first and drops devices past the cap.
+func listedPeers(peers []Peer) []Peer {
+	slices.SortFunc(peers, func(a, b Peer) int {
 		if a.Online != b.Online {
 			if a.Online {
 				return -1
@@ -546,10 +617,14 @@ func (e *Engine) Status() Status {
 		}
 		return cmp.Compare(a.DNSName, b.DNSName)
 	})
-	if len(out.Peers) > maxStatusPeers {
-		out.Peers = out.Peers[:maxStatusPeers]
-	}
-	return out
+	devices := 0
+	return slices.DeleteFunc(peers, func(p Peer) bool {
+		if p.ExitNodeOption {
+			return false
+		}
+		devices++
+		return devices > maxStatusPeers
+	})
 }
 
 // loginError is the last failed login attempt, such as a refused auth key or

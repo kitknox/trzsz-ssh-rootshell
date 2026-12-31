@@ -75,6 +75,9 @@ type tsEngine struct {
 	ctx  context.Context
 	stop context.CancelFunc
 
+	prefsMu sync.Mutex
+	prefs   tsengine.Prefs
+
 	mu        sync.Mutex
 	routerCfg *router.Config
 	dnsCfg    *dns.OSConfig
@@ -93,6 +96,9 @@ func startTailnetEngine(path *tailnetPath, conf tailscaleConfigJSON, store Tails
 	e := &tsEngine{path: path, cb: cb, kick: make(chan struct{}, 1)}
 	e.ctx, e.stop = context.WithCancel(context.Background())
 	e.tun = newChanTUN(path)
+	e.prefs = tsengine.Prefs{Hostname: conf.Hostname, AcceptRoutes: conf.AcceptRoutes, ExitNodeID: conf.ExitNodeID,
+		DisableDNS: conf.DisableDNS, ShieldsUp: conf.ShieldsUp}
+	path.lanAccess.Store(conf.ExitNodeAllowLAN)
 	defer func() {
 		if reterr != nil {
 			e.close()
@@ -101,7 +107,7 @@ func startTailnetEngine(path *tailnetPath, conf tailscaleConfigJSON, store Tails
 
 	_, err := tsengine.Start(tsengine.Config{
 		Logf:       logf,
-		Prefs:      tsengine.Prefs{Hostname: conf.Hostname, AcceptRoutes: conf.AcceptRoutes},
+		Prefs:      e.prefs,
 		ControlURL: conf.ControlURL,
 		AuthKey:    conf.AuthKey,
 		StateDir:   conf.StateDir,
@@ -189,10 +195,10 @@ func (e *tsEngine) localAddr(v4 bool) netip.Addr {
 // rebuildNetState merges router and DNS config into the path's view.
 func (e *tsEngine) rebuildNetState() {
 	e.mu.Lock()
-	st := &tailnetNetState{}
+	st := &tailnetNetState{lanAccess: e.path.lanAccess.Load()}
 	if rc := e.routerCfg; rc != nil {
 		st.addrs = append(st.addrs, rc.LocalAddrs...)
-		st.routes = append(st.routes, rc.Routes...)
+		st.setRoutes(rc.Routes, rc.LocalRoutes)
 	}
 	if dc := e.dnsCfg; dc != nil {
 		st.dnsServers = append(st.dnsServers, dc.Nameservers...)
@@ -217,6 +223,22 @@ func (e *tsEngine) rebuildNetState() {
 func (e *tsEngine) login() error  { return e.core.Login() }
 func (e *tsEngine) logout() error { return e.core.Logout() }
 
+func (e *tsEngine) setExitNode(id string, allowLAN bool) error {
+	e.prefsMu.Lock()
+	defer e.prefsMu.Unlock()
+	prefs := e.prefs
+	prefs.ExitNodeID = id
+	// First, so a new exit node never starts with the old LAN choice.
+	was := e.path.lanAccess.Swap(allowLAN)
+	if err := e.core.SetPrefs(prefs); err != nil {
+		e.path.lanAccess.Store(was)
+		return err
+	}
+	e.prefs = prefs
+	e.rebuildNetState()
+	return nil
+}
+
 type statusJSONOut struct {
 	tsengine.Status
 	TUNDrops int64        `json:"tunDrops"`
@@ -228,6 +250,8 @@ func (e *tsEngine) statusJSON() string {
 	b, _ := json.Marshal(out)
 	return string(b)
 }
+
+func (e *tsEngine) query(request string) string { return e.core.Query(request) }
 
 func (e *tsEngine) close() {
 	e.closeOnce.Do(func() {

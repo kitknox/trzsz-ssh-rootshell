@@ -96,6 +96,8 @@ func toEnginePrefs(p tailnetPrefs) tsengine.Prefs {
 		AcceptRoutes:     p.AcceptRoutes,
 		ExitNodeID:       p.ExitNodeID,
 		ExitNodeAllowLAN: p.ExitNodeAllowLAN,
+		DisableDNS:       p.DisableDNS,
+		ShieldsUp:        p.ShieldsUp,
 	}
 }
 
@@ -164,6 +166,8 @@ func (t *inAppTailnet) statusJSON() string {
 	return string(b)
 }
 
+func (t *inAppTailnet) query(request string) string { return t.core.Query(request) }
+
 func (t *inAppTailnet) trafficJSON() string { return t.traffic.json() }
 
 func (t *inAppTailnet) setPrefs(p tailnetPrefs) error {
@@ -228,8 +232,12 @@ func (t *inAppTailnet) resolve(ctx context.Context, host string) (netip.Addr, bo
 }
 
 // splitDNSDomain reports whether name falls under a split-DNS route, whose
-// resolvers are only reachable through the tailnet.
+// resolvers are only reachable through the tailnet. None does with the
+// tailnet's DNS turned off.
 func (t *inAppTailnet) splitDNSDomain(name string) bool {
+	if p := t.core.LB.Prefs(); !p.Valid() || !p.CorpDNS() {
+		return false
+	}
 	nm := t.core.LB.NetMap()
 	if nm == nil {
 		return false

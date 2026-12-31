@@ -34,7 +34,6 @@ import (
 	"net"
 	"net/netip"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,6 +55,8 @@ import (
 var (
 	quad100   = netip.MustParseAddr("100.100.100.100")
 	quad100v6 = netip.MustParseAddr("fd7a:115c:a1e0::53")
+
+	ipv4Broadcast = netip.MustParseAddr("255.255.255.255")
 )
 
 const (
@@ -85,6 +86,40 @@ type tailnetNetState struct {
 	match      []string // lower case, no trailing dot
 	search     []string
 	allDomains bool // tailnet DNS takes every query ("override local DNS")
+	// exit: an exit node carries everything routes don't cover, except the
+	// local networks in lan when lanAccess is on.
+	exit      bool
+	lanAccess bool
+	lan       []netip.Prefix
+}
+
+// setRoutes splits what Tailscale wants routed: tailnet routes, an exit
+// node's default routes, and the local networks (local).
+func (s *tailnetNetState) setRoutes(routes, local []netip.Prefix) {
+	for _, r := range routes {
+		if r.Bits() == 0 {
+			s.exit = true
+		} else {
+			s.routes = append(s.routes, r)
+		}
+	}
+	for _, l := range local {
+		if a := l.Addr(); !a.IsLoopback() && !a.IsLinkLocalUnicast() {
+			s.lan = append(s.lan, l)
+		}
+	}
+}
+
+// exitCovers reports whether the exit node carries ip.
+func (s *tailnetNetState) exitCovers(ip netip.Addr) bool {
+	if s == nil || !s.exit {
+		return false
+	}
+	ip = ip.Unmap()
+	if ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLoopback() || ip.IsUnspecified() || ip == ipv4Broadcast {
+		return false
+	}
+	return !s.lanAccess || !slices.ContainsFunc(s.lan, func(p netip.Prefix) bool { return p.Contains(ip) })
 }
 
 func (s *tailnetNetState) routesContain(ip netip.Addr) bool {
@@ -151,6 +186,7 @@ type tailnetPath struct {
 	stackMu   sync.Mutex
 	stack     *tunnelStack
 	stackErr  error
+	lanAccess atomic.Bool // the exit node leaves the LAN reachable
 	unrouted  atomic.Int64
 	dnsFake   atomic.Int64
 	dnsFwd    atomic.Int64
@@ -281,8 +317,9 @@ func (p *tailnetPath) injectPacket(data []byte, family int) {
 		return
 	}
 	// TCP DNS gets the same rules: our stack terminates it (routedDialer).
-	// Without SSH egress no rule changes an answer, so Tailscale keeps it.
-	if p.egressOn && info.proto == ipProtoTCP && info.dstPort == 53 && info.dst == quad100 {
+	// Without SSH egress no rule changes an answer, so Tailscale keeps it,
+	// unless it has no resolver for an exit node (dnsViaExit).
+	if (p.egressOn || (st != nil && st.exit && !st.allDomains)) && info.proto == ipProtoTCP && info.dstPort == 53 && info.dst == quad100 {
 		if ts := p.ensureStack(); ts != nil {
 			ts.injectPacket(data, family)
 		}
@@ -294,7 +331,7 @@ func (p *tailnetPath) injectPacket(data []byte, family int) {
 		}
 		return
 	}
-	if st.routesContain(info.dst) {
+	if st.routesContain(info.dst) || st.exitCovers(info.dst) {
 		p.stats.addBytesOut(len(data))
 		p.toTailscale(data)
 		return
@@ -304,13 +341,14 @@ func (p *tailnetPath) injectPacket(data []byte, family int) {
 
 // toStack reports whether dst is terminated locally and re-dialed over SSH
 // or a direct socket. Fake addresses and SSH CIDR rules win over tailnet
-// routes; everything else on a tailnet route stays raw.
+// routes; everything else on a tailnet route stays raw. So does what an exit
+// node carries, unless a direct rule keeps it out.
 func (p *tailnetPath) toStack(dst netip.Addr, st *tailnetNetState) bool {
 	dst = dst.Unmap()
 	if p.egressOn && fakeIPPrefix.Contains(dst) {
 		return true
 	}
-	switch p.table.matchIP(dst) {
+	switch p.ruleFor(dst, st) {
 	case routeSSH:
 		return true
 	case routeDirect:
@@ -319,7 +357,23 @@ func (p *tailnetPath) toStack(dst netip.Addr, st *tailnetNetState) bool {
 	if st.routesContain(dst) {
 		return false
 	}
+	if st != nil && st.exit {
+		return p.egressOn && p.directIPs.contains(dst)
+	}
 	return p.table.sendAllViaSSH && dst.Is4()
+}
+
+// rulesApply is false for an exit node without SSH egress: Settings turns the
+// rules off then, and a leftover direct rule must not leak around the exit.
+func (p *tailnetPath) rulesApply(st *tailnetNetState) bool {
+	return p.egressOn || st == nil || !st.exit
+}
+
+func (p *tailnetPath) ruleFor(ip netip.Addr, st *tailnetNetState) routeAction {
+	if !p.rulesApply(st) {
+		return routeNone
+	}
+	return p.table.matchIP(ip)
 }
 
 var caEndpointAddr = netip.MustParseAddr(caEndpointIP)
@@ -336,6 +390,10 @@ func (p *tailnetPath) captureToStack(info ipPacketInfo, st *tailnetNetState) boo
 	}
 	if st.routesContain(info.dst) {
 		return info.proto == ipProtoTCP
+	}
+	if st.exitCovers(info.dst) {
+		// The netstack refuses QUIC while recording, so browsers use TCP.
+		return info.proto == ipProtoTCP || (info.proto == ipProtoUDP && info.dstPort == 443)
 	}
 	return true
 }
@@ -524,10 +582,8 @@ func (p *tailnetPath) handleDNS(info ipPacketInfo, pkt []byte, st *tailnetNetSta
 		p.toTailscale(pkt)
 	case dnsFakeAnswer:
 		reply(p.fakeAnswer(q))
-	case dnsViaSSH:
-		p.forwardDNS(q, info, reply, true, false)
 	default:
-		p.forwardDNS(q, info, reply, false, remember)
+		p.forwardDNS(q, info, reply, route, remember)
 	}
 }
 
@@ -538,6 +594,7 @@ const (
 	dnsToTailscale dnsDestination = iota
 	dnsFakeAnswer                 // SSH rule: resolved on the SSH host later
 	dnsViaSSH
+	dnsViaExit
 	dnsDirect
 )
 
@@ -547,17 +604,22 @@ func (p *tailnetPath) dnsRoute(q dnsQuestion, ok bool, st *tailnetNetState) (dns
 	if !ok || st.isTailnetName(q.name) {
 		return dnsToTailscale, false
 	}
-	switch p.table.matchHost(q.name) {
-	case routeSSH:
-		return dnsFakeAnswer, false
-	case routeDirect:
-		return dnsDirect, p.table.sendAllViaSSH
+	exit := st != nil && st.exit
+	if p.rulesApply(st) {
+		switch p.table.matchHost(q.name) {
+		case routeSSH:
+			return dnsFakeAnswer, false
+		case routeDirect:
+			return dnsDirect, p.table.sendAllViaSSH || exit
+		}
 	}
 	switch {
 	case st != nil && st.allDomains:
 		// The tailnet set global resolvers; they also own split-DNS routes
 		// Tailscale doesn't expose, so they win over the SSH fallback.
 		return dnsToTailscale, false
+	case exit:
+		return dnsViaExit, false
 	case p.table.sendAllViaSSH:
 		return dnsViaSSH, false
 	default:
@@ -595,7 +657,7 @@ func (p *tailnetPath) resolveDNS(ctx context.Context, query []byte) []byte {
 	default:
 		p.dnsFwd.Add(1)
 		// The client asked over TCP, usually after a truncated UDP answer.
-		resp, err = p.exchangeDNS(ctx, query, route == dnsViaSSH, true)
+		resp, err = p.exchangeDNS(ctx, query, route, true)
 		if err == nil && remember {
 			for _, a := range dnsAnswerAddrs(resp) {
 				p.directIPs.add(a)
@@ -655,9 +717,9 @@ func (p *tailnetPath) serveDNSOverTCP() net.Conn {
 	return client
 }
 
-// forwardDNS resolves q upstream, over SSH or a direct socket, off the
-// packet path. remember records the answers as direct destinations.
-func (p *tailnetPath) forwardDNS(q dnsQuestion, info ipPacketInfo, reply func([]byte), viaSSH, remember bool) {
+// forwardDNS resolves q upstream, along route, off the packet path. remember
+// records the answers as direct destinations.
+func (p *tailnetPath) forwardDNS(q dnsQuestion, info ipPacketInfo, reply func([]byte), route dnsDestination, remember bool) {
 	select {
 	case p.dnsSem <- struct{}{}:
 	default:
@@ -670,7 +732,7 @@ func (p *tailnetPath) forwardDNS(q dnsQuestion, info ipPacketInfo, reply func([]
 		defer func() { <-p.dnsSem }()
 		ctx, cancel := context.WithTimeout(p.ctx, dnsUpstreamTimeout)
 		defer cancel()
-		resp, err := p.exchangeDNS(ctx, query, viaSSH, false)
+		resp, err := p.exchangeDNS(ctx, query, route, false)
 		if err != nil {
 			p.dnsFailed.Add(1)
 			reply(dnsAnswer(q, dnsmessage.RCodeServerFailure, nil, 0))
@@ -685,16 +747,18 @@ func (p *tailnetPath) forwardDNS(q dnsQuestion, info ipPacketInfo, reply func([]
 	}()
 }
 
-// exchangeDNS asks the upstream servers; SSH carries only TCP, and overTCP
-// keeps a TCP client's query on TCP.
-func (p *tailnetPath) exchangeDNS(ctx context.Context, query []byte, viaSSH, overTCP bool) ([]byte, error) {
+// exchangeDNS asks the upstream servers; SSH and an exit node carry it as
+// TCP, and overTCP keeps a TCP client's query on TCP.
+func (p *tailnetPath) exchangeDNS(ctx context.Context, query []byte, route dnsDestination, overTCP bool) ([]byte, error) {
 	var lastErr error
 	for _, server := range p.upstream {
 		var resp []byte
 		var err error
 		switch {
-		case viaSSH:
+		case route == dnsViaSSH:
 			resp, err = dnsExchangeTCP(ctx, p.egressTCP(), server, query)
+		case route == dnsViaExit:
+			resp, err = dnsExchangeTCP(ctx, tailnetDialer{p}, server, query)
 		case overTCP:
 			resp, err = dnsExchangeTCP(ctx, p.direct, server, query)
 		default:
@@ -736,6 +800,17 @@ func dnsExchangeUDP(ctx context.Context, d udpDialer, server string, query []byt
 	}
 }
 
+// tailnetDialer dials host:port over WireGuard.
+type tailnetDialer struct{ p *tailnetPath }
+
+func (d tailnetDialer) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
+	dst, err := netip.ParseAddrPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	return d.p.dialTailnet(ctx, dst)
+}
+
 // routedDialer picks the egress for each flow our netstack terminates.
 type routedDialer struct {
 	p *tailnetPath
@@ -764,11 +839,7 @@ func (d *routedDialer) DialTCP(ctx context.Context, addr string) (net.Conn, erro
 	case egressSSH:
 		return p.egressTCP().DialTCP(ctx, addr)
 	case egressTailnet:
-		portNum, err := strconv.ParseUint(port, 10, 16)
-		if err != nil {
-			return nil, err
-		}
-		return p.dialTailnet(ctx, netip.AddrPortFrom(ip, uint16(portNum)))
+		return tailnetDialer{p}.DialTCP(ctx, addr)
 	}
 	return p.direct.DialTCP(ctx, addr)
 }
@@ -823,13 +894,20 @@ const (
 )
 
 // egressFor picks where a flow our netstack terminated goes: an SSH rule
-// first, then the tailnet, then the default.
+// first, then the tailnet, then the default: an exit node or SSH.
 func (p *tailnetPath) egressFor(ip netip.Addr) egressKind {
+	st := p.state.Load()
 	if p.egressOn && p.table.matchIP(ip) == routeSSH {
 		return egressSSH
 	}
-	if p.state.Load().routesContain(ip) {
+	if st.routesContain(ip) {
 		return egressTailnet
+	}
+	if st != nil && st.exit {
+		if p.ruleFor(ip, st) != routeDirect && !p.directIPs.contains(ip) && st.exitCovers(ip) {
+			return egressTailnet
+		}
+		return egressDirect
 	}
 	if p.viaSSH(ip) {
 		return egressSSH
@@ -858,6 +936,7 @@ type tunnelNetworkSettings struct {
 	IPv4Excluded  []string `json:"ipv4Excluded,omitempty"`
 	IPv6Addresses []string `json:"ipv6Addresses,omitempty"`
 	IPv6Routes    []string `json:"ipv6Routes,omitempty"`
+	IPv6Excluded  []string `json:"ipv6Excluded,omitempty"`
 	DNSServers    []string `json:"dnsServers,omitempty"`
 	MatchDomains  []string `json:"matchDomains,omitempty"` // [""] = every query
 	SearchDomains []string `json:"searchDomains,omitempty"`
@@ -868,6 +947,10 @@ type tunnelNetworkSettings struct {
 // placeholderTunnelAddr keeps the interface configured before login, when
 // Tailscale has no address yet.
 const placeholderTunnelAddr = "10.0.0.2"
+
+// placeholderTunnelAddr6 lets the tunnel take IPv6 on a tailnet that gives the
+// node no IPv6 address, so it can't leak around an exit node.
+const placeholderTunnelAddr6 = "fd72:6f6f:7473::2"
 
 func (p *tailnetPath) networkSettings() tunnelNetworkSettings {
 	st := p.state.Load()
@@ -914,27 +997,60 @@ func (p *tailnetPath) networkSettings() tunnelNetworkSettings {
 			addRoute(fakeIPPrefix)
 		}
 	}
-	if s.FullTunnel {
+	exclude := func(pfx netip.Prefix) {
+		// Tailnet routes win over direct rules (see toStack), so never
+		// exclude a prefix that overlaps one; Go sorts those packets.
+		if slices.ContainsFunc(st.routes, pfx.Overlaps) {
+			return
+		}
+		if pfx.Addr().Is4() {
+			add(&s.IPv4Excluded, pfx.String())
+		} else if st.exit {
+			add(&s.IPv6Excluded, pfx.String())
+		}
+	}
+	capturing := p.capturing.Load()
+	if st.exit {
+		s.FullTunnel = true
+		if len(s.IPv6Addresses) == 0 {
+			s.IPv6Addresses = []string{placeholderTunnelAddr6}
+		}
+		add(&s.IPv4Routes, "0.0.0.0/0")
+		add(&s.IPv6Routes, "::/0")
+		for _, pfx := range st.lan {
+			switch {
+			case !st.lanAccess:
+				// The LAN's own routes beat a default route; these take it.
+				addRoute(pfx)
+			case !p.egressOn || !slices.ContainsFunc(p.table.prefixes(routeSSH), pfx.Overlaps):
+				exclude(pfx)
+			}
+		}
+		// Recording sees direct rules' traffic too; Go dials it out directly.
+		if p.egressOn && !capturing {
+			for _, pfx := range p.table.directExclusions() {
+				exclude(pfx)
+			}
+		}
+	} else if s.FullTunnel {
 		s.IPv4Routes = []string{"0.0.0.0/0"}
 		for _, pfx := range p.table.directExclusions() {
-			// Tailnet routes win over direct rules (see toStack), so never
-			// exclude a prefix that overlaps one; Go sorts those packets.
-			if pfx.Addr().Is4() && !slices.ContainsFunc(st.routes, pfx.Overlaps) {
-				add(&s.IPv4Excluded, pfx.String())
-			}
+			exclude(pfx)
 		}
 	}
 	if p.servesCA.Load() {
 		addRoute(netip.PrefixFrom(caEndpointAddr, 32))
 	}
-	capturing := p.capturing.Load()
 	if capturing {
 		// Recording: everything enters the tunnel so the engine sees it,
 		// direct rules included (Go dials those out directly).
-		s.IPv4Routes = []string{"0.0.0.0/0"}
-		s.IPv4Excluded = nil
-		if len(s.IPv6Addresses) > 0 {
-			s.IPv6Routes = []string{"::/0"}
+		// An exit node already routes it all; its LAN handling stays as it is.
+		if !st.exit {
+			s.IPv4Routes = []string{"0.0.0.0/0"}
+			s.IPv4Excluded = nil
+			if len(s.IPv6Addresses) > 0 {
+				s.IPv6Routes = []string{"::/0"}
+			}
 		}
 	}
 

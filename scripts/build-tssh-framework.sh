@@ -29,8 +29,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/tssh-build-common.sh"
 
-# Tailscale features for the in-app engine (userspace netstack). Exit nodes
-# need useexitnode; the VPN extension leaves them out.
+# Tailscale features for the in-app engine (userspace netstack).
 TSSH_TAILSCALE_FEATURES="netstack,dns,useroutes,ipnbus,health,tailnetlock,useexitnode,udptransport,nattraversal"
 
 TRZSZ_SSH_DIR="${TRZSZ_SSH_DIR:-}"

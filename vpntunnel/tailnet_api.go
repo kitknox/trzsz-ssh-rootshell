@@ -69,6 +69,12 @@ type tailscaleConfigJSON struct {
 	ControlURL   string `json:"controlURL,omitempty"` // coordination server; empty is Tailscale's
 	AuthKey      string `json:"authKey,omitempty"`    // registers a new node without the login page
 	StateDir     string `json:"stateDir,omitempty"`   // scratch directory, no secrets
+	// ExitNodeID is the stable ID of the node that carries everything off the
+	// tailnet. It takes the place of routing's sendAllViaSSH.
+	ExitNodeID       string `json:"exitNodeID,omitempty"`
+	ExitNodeAllowLAN bool   `json:"exitNodeAllowLAN,omitempty"`
+	DisableDNS       bool   `json:"disableDNS,omitempty"` // leave the tailnet's DNS settings unused
+	ShieldsUp        bool   `json:"shieldsUp,omitempty"`  // refuse incoming connections
 	// "tssh": SSH rules apply now; the tsshd egress attaches later
 	// (TailscaleAttachTSSH). SSH egress uses socks5Address instead.
 	Egress string `json:"egress,omitempty"`
@@ -90,7 +96,9 @@ type tailnetEngine interface {
 	close()
 	login() error
 	logout() error
+	setExitNode(id string, allowLAN bool) error
 	statusJSON() string
+	query(request string) string
 }
 
 var (
@@ -250,6 +258,17 @@ func TailscaleLogout() error {
 	return e.logout()
 }
 
+// TailscaleSetExitNode sends everything off the tailnet through the node with
+// this stable ID, or stops with "". It applies to the running tunnel; new
+// network settings arrive through OnTailscaleState.
+func TailscaleSetExitNode(nodeID string, allowLAN bool) error {
+	e, _ := currentTailnet()
+	if e == nil {
+		return fmt.Errorf("vpntunnel: tailscale is not running")
+	}
+	return e.setExitNode(nodeID, allowLAN)
+}
+
 // TailscaleStatus returns JSON with the node, its peers and path counters.
 func TailscaleStatus() string {
 	e, _ := currentTailnet()
@@ -257,6 +276,17 @@ func TailscaleStatus() string {
 		return `{"state":"Stopped"}`
 	}
 	return e.statusJSON()
+}
+
+// TailscaleQuery answers one diagnostic request, such as a ping or a DNS
+// lookup (tsengine's Engine.Query). It can block for as long as the request's
+// timeout.
+func TailscaleQuery(requestJSON string) string {
+	e, _ := currentTailnet()
+	if e == nil {
+		return `{"error":"Tailscale is not running"}`
+	}
+	return e.query(requestJSON)
 }
 
 // TailscaleNetworkSettings returns the current tunnelNetworkSettings JSON.

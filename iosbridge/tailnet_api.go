@@ -95,6 +95,8 @@ type tailnetPrefs struct {
 	AcceptRoutes     bool   `json:"acceptRoutes,omitempty"`
 	ExitNodeID       string `json:"exitNodeID,omitempty"`
 	ExitNodeAllowLAN bool   `json:"exitNodeAllowLAN,omitempty"`
+	DisableDNS       bool   `json:"disableDNS,omitempty"`
+	ShieldsUp        bool   `json:"shieldsUp,omitempty"`
 }
 
 // tailnetBackend is the running engine (tailnet.go) or nothing (stub).
@@ -103,6 +105,7 @@ type tailnetBackend interface {
 	login() error
 	logout() error
 	statusJSON() string
+	query(request string) string
 	// trafficJSON reports byte and connection counts since the engine started.
 	trafficJSON() string
 	setPrefs(tailnetPrefs) error
@@ -211,7 +214,17 @@ func TailnetStatus() string {
 	return b.statusJSON()
 }
 
-// TailnetSetPrefs applies hostname, acceptRoutes and the exit node.
+// TailnetQuery answers one diagnostic request, such as a ping or a DNS lookup
+// (tsengine's Engine.Query). It can block for as long as the request's timeout.
+func TailnetQuery(requestJSON string) string {
+	b := currentTailnetBackend()
+	if b == nil {
+		return `{"error":"Tailscale is not running"}`
+	}
+	return b.query(requestJSON)
+}
+
+// TailnetSetPrefs applies the user's preferences to the running engine.
 func TailnetSetPrefs(prefsJSON string) error {
 	b := currentTailnetBackend()
 	if b == nil {
