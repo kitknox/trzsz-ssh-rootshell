@@ -217,6 +217,7 @@ build_maccatalyst_framework() {
     # Get SDK path
     local ts_tags
     ts_tags="$(tssh_tailscale_build_tags "$TSSH_TAILSCALE_FEATURES")" || error "could not resolve Tailscale feature tags"
+    ts_tags="rootshell_maccatalyst,$ts_tags"
     local CATALYST_SDK=$(xcrun --sdk macosx --show-sdk-path)
     local CC=$(xcrun --sdk macosx --find clang)
 
@@ -743,6 +744,12 @@ verify_framework() {
         lib=$(find "$FRAMEWORK_PATH/$slice" -type f \( -name "lib$FRAMEWORK_NAME.a" -o -name "$FRAMEWORK_NAME" \) | head -1)
         [[ -n "$lib" ]] || error "$slice has no library"
         LC_ALL=C grep -a -q "$marker" "$lib" || error "$slice is missing Tailscale"
+        # Only Catalyst shares its node with a native macOS extension.
+        if LC_ALL=C grep -aFq 'tailnet_maccatalyst.go' "$lib"; then
+            [[ "$slice" == *-maccatalyst ]] || error "$slice reports macOS to Tailscale"
+        elif [[ "$slice" == *-maccatalyst ]]; then
+            error "$slice is missing the Tailscale macOS host info hook"
+        fi
         log "  ✓ $slice includes Tailscale ($(du -h "$lib" | cut -f1))"
     done
 
